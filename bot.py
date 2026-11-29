@@ -10,14 +10,15 @@ ROLE_MEMBER_NAME = "Боец"
 ROLE_RECRUITER_NAME = "Рекрут"
 WELCOME_CHANNEL_NAME = "заявка-в-клан"
 MAX_WARNS = 3
-NEWBIE_IMMUNITY_SEC = 48 * 3600  # Иммунитет новичков: 2 суток (48 часов)
+NEWBIE_IMMUNITY_SEC = 48 * 3600
 
 db_pool = None
 stats_data = {}
+guild_settings = {}
 voice_sessions = {}
 
 async def init_db():
-    global db_pool, stats_data
+    global db_pool, stats_data, guild_settings
     db_url = os.getenv("DATABASE_URL")
     if not db_url:
         print("ВНИМАНИЕ: DATABASE_URL не задан!")
@@ -37,13 +38,17 @@ async def init_db():
                 afk_reason TEXT DEFAULT ''
             )
         """)
-        # Безопасно добавляем новые колонки, если таблица уже существовала
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS guild_config (
+                guild_id TEXT PRIMARY KEY,
+                review_channel_id BIGINT DEFAULT 0
+            )
+        """)
         await conn.execute("ALTER TABLE clan_users ADD COLUMN IF NOT EXISTS joined_clan_ts DOUBLE PRECISION DEFAULT 0")
         await conn.execute("ALTER TABLE clan_users ADD COLUMN IF NOT EXISTS afk_until DOUBLE PRECISION DEFAULT 0")
         await conn.execute("ALTER TABLE clan_users ADD COLUMN IF NOT EXISTS afk_reason TEXT DEFAULT ''")
 
-        rows = await conn.fetch("SELECT * FROM clan_users")
-        for r in rows:
+        for r in await conn.fetch("SELECT * FROM clan_users"):
             stats_data[r["user_id"]] = {
                 "voice_sec": r["voice_sec"],
                 "capts": r["capts"],
@@ -54,7 +59,19 @@ async def init_db():
                 "afk_until": r["afk_until"] or 0,
                 "afk_reason": r["afk_reason"] or ""
             }
-    print(f"База данных подключена! Загружено профилей: {len(stats_data)}")
+        for r in await conn.fetch("SELECT * FROM guild_config"):
+            guild_settings[int(r["guild_id"])] = r["review_channel_id"]
+    print(f"База данных подключена! Профилей: {len(stats_data)}")
+
+async def save_review_channel(guild_id: int, channel_id: int):
+    guild_settings[guild_id] = channel_id
+    if not db_pool:
+        return
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO guild_config (guild_id, review_channel_id) VALUES ($1, $2)
+            ON CONFLICT (guild_id) DO UPDATE SET review_channel_id = EXCLUDED.review_channel_id
+        """, str(guild_id), channel_id)
 
 async def sync_user_db(user_id: int):
     if not db_pool:
@@ -109,108 +126,134 @@ def can_review(member: discord.Member) -> bool:
     return role in member.roles if role else False
 
 class CaptView(discord.ui.View):
-    def __init__(self, max_players: int, title: str, target: str, time_str: str):
+    def __init__(self, max_players: int = 12, title: str = "Сбор на капт Robrun", target: str = "", time_str: str = "Сейчас"):
         super().__init__(timeout=None)
         self.max_players = max_players
         self.title = title
         self.target = target
         self.time_str = time_str
-        self.roster = []
-        self.counted_users = set()
 
-    def create_embed(self):
+    def create_embed(self, roster_ids: list):
         embed = discord.Embed(
             title=f"⚔️ {self.title}",
             description=f"**Бизнес / Район:** {self.target}\n**Время:** {self.time_str}\n**Формат:** {self.max_players}x{self.max_players}",
             color=discord.Color.red()
         )
-        lines = [f"{i+1} - {self.roster[i].mention}" if i < len(self.roster) else f"{i+1} - *Пусто*" for i in range(self.max_players)]
-        embed.add_field(name=f"Состав ({len(self.roster)}/{self.max_players})", value="\n".join(lines), inline=False)
+        lines = [f"{i+1} - <@{roster_ids[i]}>" if i < len(roster_ids) else f"{i+1} - *Пусто*" for i in range(self.max_players)]
+        embed.add_field(name=f"Состав ({len(roster_ids)}/{self.max_players})", value="\n".join(lines), inline=False)
         return embed
+
+    def parse_message(self, message: discord.Message):
+        embed = message.embeds[0]
+        field_lines = embed.fields[0].value.splitlines()
+        max_p = len(field_lines)
+        roster_ids = []
+        for line in field_lines:
+            if "<@" in line:
+                uid_str = line.split("<@")[1].split(">")[0].replace("!", "")
+                if uid_str.isdigit():
+                    roster_ids.append(int(uid_str))
+        return embed, max_p, roster_ids
+
+    def rebuild_embed(self, old_embed: discord.Embed, max_p: int, roster_ids: list):
+        lines = [f"{i+1} - <@{roster_ids[i]}>" if i < len(roster_ids) else f"{i+1} - *Пусто*" for i in range(max_p)]
+        old_embed.set_field_at(0, name=f"Состав ({len(roster_ids)}/{max_p})", value="\n".join(lines), inline=False)
+        return old_embed
 
     @discord.ui.button(label="Записаться на капт", style=discord.ButtonStyle.success, emoji="⚔️", custom_id="capt_join")
     async def join_capt(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user in self.roster:
+        embed, max_p, roster_ids = self.parse_message(interaction.message)
+        if interaction.user.id in roster_ids:
             return await interaction.response.send_message("Ты уже записан на капт!", ephemeral=True)
-        if len(self.roster) >= self.max_players:
+        if len(roster_ids) >= max_p:
             return await interaction.response.send_message("Все места заняты!", ephemeral=True)
-        self.roster.append(interaction.user)
+        roster_ids.append(interaction.user.id)
         touch_user(interaction.user.id)
-        if interaction.user.id not in self.counted_users:
-            self.counted_users.add(interaction.user.id)
-            stats_data[str(interaction.user.id)]["capts"] += 1
+        stats_data[str(interaction.user.id)]["capts"] += 1
         await sync_user_db(interaction.user.id)
-        await interaction.response.edit_message(embed=self.create_embed(), view=self)
+        await interaction.response.edit_message(embed=self.rebuild_embed(embed, max_p, roster_ids), view=self)
 
     @discord.ui.button(label="Выйти с капта", style=discord.ButtonStyle.danger, emoji="❌", custom_id="capt_leave")
     async def leave_capt(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user not in self.roster:
+        embed, max_p, roster_ids = self.parse_message(interaction.message)
+        if interaction.user.id not in roster_ids:
             return await interaction.response.send_message("Тебя и так нет в списке!", ephemeral=True)
-        self.roster.remove(interaction.user)
-        await interaction.response.edit_message(embed=self.create_embed(), view=self)
+        roster_ids.remove(interaction.user.id)
+        await interaction.response.edit_message(embed=self.rebuild_embed(embed, max_p, roster_ids), view=self)
 
     @discord.ui.button(label="Кто не в войсе?", style=discord.ButtonStyle.secondary, emoji="🔍", custom_id="capt_check_voice")
     async def check_voice(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not can_review(interaction.user):
             return await interaction.response.send_message("⛔ Проверять войс могут только офицеры/рекрутеры!", ephemeral=True)
-        if not self.roster:
+        _, _, roster_ids = self.parse_message(interaction.message)
+        if not roster_ids:
             return await interaction.response.send_message("Список на капт пока пуст.", ephemeral=True)
         missing = []
-        for u in self.roster:
-            member = interaction.guild.get_member(u.id)
+        for uid in roster_ids:
+            member = interaction.guild.get_member(uid)
             if not member or not member.voice or not member.voice.channel or member.voice.channel == interaction.guild.afk_channel:
-                missing.append(u.mention)
+                missing.append(f"<@{uid}>")
         if not missing:
             return await interaction.response.send_message("✅ **Все записавшиеся уже сидят в голосовых каналах!**", ephemeral=True)
         await interaction.response.send_message(
-            content=f"🔊 **Срочно зайти в войс на капт ({self.target}):** {', '.join(missing)}",
+            content=f"🔊 **Срочно зайти в войс на капт:** {', '.join(missing)}",
             allowed_mentions=discord.AllowedMentions(users=True)
         )
+
 pending_applicants = set()
 
 class ReviewApplicationView(discord.ui.View):
-    def __init__(self, applicant: discord.Member, game_nick: str):
+    def __init__(self):
         super().__init__(timeout=None)
-        self.applicant = applicant
-        self.game_nick = game_nick
 
-    @discord.ui.button(label="Принять в клан", style=discord.ButtonStyle.success, emoji="✅")
+    def extract_applicant(self, interaction: discord.Interaction):
+        embed = interaction.message.embeds[0]
+        cand_val = embed.fields[0].value
+        uid_str = cand_val.split("<@")[1].split(">")[0].replace("!", "")
+        game_nick = embed.fields[1].value
+        applicant = interaction.guild.get_member(int(uid_str))
+        return embed, int(uid_str), applicant, game_nick
+
+    @discord.ui.button(label="Принять в клан", style=discord.ButtonStyle.success, emoji="✅", custom_id="app_accept_persist")
     async def accept_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not can_review(interaction.user):
             return await interaction.response.send_message(f"⛔ Нужна роль `{ROLE_RECRUITER_NAME}`!", ephemeral=True)
-        pending_applicants.discard(self.applicant.id)
+        embed, uid, applicant, game_nick = self.extract_applicant(interaction)
+        pending_applicants.discard(uid)
+        if not applicant:
+            return await interaction.response.send_message("Кандидат уже вышел с сервера.", ephemeral=True)
         role = discord.utils.get(interaction.guild.roles, name=ROLE_MEMBER_NAME)
         if not role:
             return await interaction.response.send_message(f"Ошибка: роль `{ROLE_MEMBER_NAME}` не найдена!", ephemeral=True)
         try:
-            await self.applicant.add_roles(role)
+            await applicant.add_roles(role)
         except discord.Forbidden:
             return await interaction.response.send_message("Ошибка прав: перетащите роль бота ВЫШЕ роли 'Боец'!", ephemeral=True)
         try:
-            await self.applicant.edit(nick=self.game_nick)
+            await applicant.edit(nick=game_nick)
         except Exception:
             pass
-        touch_user(self.applicant.id, nick=self.game_nick, set_joined=True)
-        await sync_user_db(self.applicant.id)
+        touch_user(applicant.id, nick=game_nick, set_joined=True)
+        await sync_user_db(applicant.id)
         try:
-            await self.applicant.send(f"🎉 Ваша заявка на сервере **{interaction.guild.name}** одобрена! Доступ открыт.")
+            await applicant.send(f"🎉 Ваша заявка на сервере **{interaction.guild.name}** одобрена! Доступ открыт.")
         except Exception:
             pass
-        embed = interaction.message.embeds[0]
         embed.color = discord.Color.green()
         embed.add_field(name="Решение", value=f"✅ Принят (проверил {interaction.user.mention})", inline=False)
         await interaction.response.edit_message(embed=embed, view=None)
 
-    @discord.ui.button(label="Отклонить", style=discord.ButtonStyle.danger, emoji="❌")
+    @discord.ui.button(label="Отклонить", style=discord.ButtonStyle.danger, emoji="❌", custom_id="app_reject_persist")
     async def reject_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not can_review(interaction.user):
             return await interaction.response.send_message(f"⛔ Нужна роль `{ROLE_RECRUITER_NAME}`!", ephemeral=True)
-        pending_applicants.discard(self.applicant.id)
-        try:
-            await self.applicant.send(f"❌ Ваша заявка в клан на сервере **{interaction.guild.name}** отклонена.")
-        except Exception:
-            pass
-        embed = interaction.message.embeds[0]
+        embed, uid, applicant, _ = self.extract_applicant(interaction)
+        pending_applicants.discard(uid)
+        if applicant:
+            try:
+                await applicant.send(f"❌ Ваша заявка в клан на сервере **{interaction.guild.name}** отклонена.")
+            except Exception:
+                pass
         embed.color = discord.Color.dark_gray()
         embed.add_field(name="Решение", value=f"❌ Отклонен (проверил {interaction.user.mention})", inline=False)
         await interaction.response.edit_message(embed=embed, view=None)
@@ -223,9 +266,10 @@ class ApplicationModal(discord.ui.Modal, title="Анкета на вступле
     experience = discord.ui.TextInput(label="Стаж, опыт на каптах и стрельба", style=discord.TextStyle.paragraph, placeholder="Опишите ваш опыт...", max_length=500)
 
     async def on_submit(self, interaction: discord.Interaction):
-        review_channel = interaction.guild.get_channel(self.review_channel_id)
+        rev_id = guild_settings.get(interaction.guild.id, 0)
+        review_channel = interaction.guild.get_channel(rev_id) if rev_id else None
         if not review_channel:
-            return await interaction.response.send_message("Ошибка: канал заявок не найден.", ephemeral=True)
+            return await interaction.response.send_message("Ошибка: канал заявок не настроен. Администратор должен 1 раз прописать `/recruit`.", ephemeral=True)
         pending_applicants.add(interaction.user.id)
         recruiter_role = discord.utils.get(interaction.guild.roles, name=ROLE_RECRUITER_NAME)
         ping_text = f"{recruiter_role.mention} — новая заявка!" if recruiter_role else "Новая заявка в клан!"
@@ -239,13 +283,12 @@ class ApplicationModal(discord.ui.Modal, title="Анкета на вступле
         embed.add_field(name="Время игры и онлайн", value=self.online_hours.value, inline=False)
         embed.add_field(name="Стаж, капты и стрельба", value=self.experience.value, inline=False)
 
-        await review_channel.send(content=ping_text, embed=embed, view=ReviewApplicationView(interaction.user, self.game_nick.value), allowed_mentions=discord.AllowedMentions(roles=True))
+        await review_channel.send(content=ping_text, embed=embed, view=ReviewApplicationView(), allowed_mentions=discord.AllowedMentions(roles=True))
         await interaction.response.send_message("✅ **Анкета отправлена!** Ожидайте проверки рекрутерами.", ephemeral=True)
 
 class ApplyButtonView(discord.ui.View):
-    def __init__(self, review_channel_id: int):
+    def __init__(self):
         super().__init__(timeout=None)
-        self.review_channel_id = review_channel_id
 
     @discord.ui.button(label="Подать заявку в клан", style=discord.ButtonStyle.primary, emoji="📝", custom_id="apply_clan_btn")
     async def open_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -254,9 +297,7 @@ class ApplyButtonView(discord.ui.View):
             return await interaction.response.send_message("Ты уже в клане!", ephemeral=True)
         if interaction.user.id in pending_applicants:
             return await interaction.response.send_message("⏳ Твоя заявка уже на рассмотрении!", ephemeral=True)
-        modal = ApplicationModal()
-        modal.review_channel_id = self.review_channel_id
-        await interaction.response.send_modal(modal)
+        await interaction.response.send_modal(ApplicationModal())
 
 class PurgeKickView(discord.ui.View):
     def __init__(self, candidate_ids: list):
@@ -298,13 +339,17 @@ class RollcallModal(discord.ui.Modal, title="Перекличка клана Rob
             await interaction.user.edit(nick=self.nick.value)
         except Exception:
             pass
-        self.view_ref.confirmed[interaction.user.id] = self.nick.value
-        await self.view_ref.update_msg(interaction)
+        embed = interaction.message.embeds[0]
+        current_val = embed.fields[0].value
+        lines = [] if "Пока никто" in current_val else current_val.splitlines()
+        lines = [l for l in lines if f"<@{interaction.user.id}>" not in l]
+        lines.append(f"{len(lines)+1}. <@{interaction.user.id}> — **{self.nick.value}**")
+        embed.set_field_at(0, name=f"Отметились ({len(lines)})", value="\n".join(lines)[:1024], inline=False)
+        await interaction.response.edit_message(embed=embed, view=RollcallView())
 
 class RollcallView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
-        self.confirmed = {}
 
     def build_embed(self):
         embed = discord.Embed(
@@ -312,18 +357,12 @@ class RollcallView(discord.ui.View):
             description="Нажмите кнопку ниже и укажите свой актуальный игровой ник в **Robrun**.\nВсе, кто не отметится, будут исключены из клана и Discord!",
             color=discord.Color.orange()
         )
-        text = "\n".join([f"{i+1}. <@{uid}> — **{gnick}**" for i, (uid, gnick) in enumerate(self.confirmed.items())]) or "*Пока никто не отметился*"
-        embed.add_field(name=f"Отметились ({len(self.confirmed)})", value=text[:1024], inline=False)
+        embed.add_field(name="Отметились (0)", value="*Пока никто не отметился*", inline=False)
         return embed
-
-    async def update_msg(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
     @discord.ui.button(label="Я активен (ввести ник)", style=discord.ButtonStyle.success, emoji="✅", custom_id="rollcall_confirm")
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        modal = RollcallModal()
-        modal.view_ref = self
-        await interaction.response.send_modal(modal)
+        await interaction.response.send_modal(RollcallModal())
 
 class ClanBot(commands.Bot):
     def __init__(self):
@@ -334,6 +373,10 @@ class ClanBot(commands.Bot):
 
     async def setup_hook(self):
         await init_db()
+        self.add_view(CaptView())
+        self.add_view(ApplyButtonView())
+        self.add_view(ReviewApplicationView())
+        self.add_view(RollcallView())
         await self.tree.sync()
 
 bot = ClanBot()
@@ -379,14 +422,15 @@ async def capt(interaction: discord.Interaction, target: str, slots: int = 12, t
     role = discord.utils.get(interaction.guild.roles, name=ROLE_MEMBER_NAME)
     role_mention = role.mention if role else f"@{ROLE_MEMBER_NAME}"
     view = CaptView(max_players=slots, title="Сбор на капт Robrun", target=target, time_str=time)
-    await interaction.response.send_message(content=f"@everyone {role_mention} — общий сбор на капт (**{target}**)!", embed=view.create_embed(), view=view, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
+    await interaction.response.send_message(content=f"@everyone {role_mention} — общий сбор на капт (**{target}**)!", embed=view.create_embed([]), view=view, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
 
 @bot.tree.command(name="recruit", description="Создать панель с кнопкой заявки в клан")
 @app_commands.describe(review_channel="Закрытый канал, куда будут приходить анкеты")
 async def recruit(interaction: discord.Interaction, review_channel: discord.TextChannel):
+    await save_review_channel(interaction.guild.id, review_channel.id)
     embed = discord.Embed(title="🛡️ Вступление в клан", description="Добро пожаловать! Нажми кнопку **«Подать заявку в клан»** ниже, заполни все 5 пунктов и дождись решения рекрутера.", color=discord.Color.blue())
-    await interaction.channel.send(embed=embed, view=ApplyButtonView(review_channel.id))
-    await interaction.response.send_message("✅ Панель вступления установлена!", ephemeral=True)
+    await interaction.channel.send(embed=embed, view=ApplyButtonView())
+    await interaction.response.send_message("✅ Вечная панель вступления установлена!", ephemeral=True)
 
 @bot.tree.command(name="afk", description="Взять отпуск (защита от кика при чистке /purge)")
 @app_commands.describe(days="На сколько дней отпуск (от 1 до 7)", reason="Причина отсутствия")
