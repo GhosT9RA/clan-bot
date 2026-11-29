@@ -1,6 +1,7 @@
 import json
 import os
 import time
+import asyncpg
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -8,33 +9,90 @@ from discord.ext import commands
 ROLE_MEMBER_NAME = "Боец"
 ROLE_RECRUITER_NAME = "Рекрут"
 WELCOME_CHANNEL_NAME = "заявка-в-клан"
-STATS_FILE = "stats.json"
+MAX_WARNS = 3
+NEWBIE_IMMUNITY_SEC = 48 * 3600  # Иммунитет новичков: 2 суток (48 часов)
 
-def load_stats() -> dict:
-    if os.path.exists(STATS_FILE):
-        try:
-            with open(STATS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
-
-def save_stats(data: dict):
-    with open(STATS_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-stats_data = load_stats()
+db_pool = None
+stats_data = {}
 voice_sessions = {}
 
-def touch_user(user_id: int, nick: str = None):
+async def init_db():
+    global db_pool, stats_data
+    db_url = os.getenv("DATABASE_URL")
+    if not db_url:
+        print("ВНИМАНИЕ: DATABASE_URL не задан!")
+        return
+    db_pool = await asyncpg.create_pool(db_url)
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS clan_users (
+                user_id TEXT PRIMARY KEY,
+                voice_sec BIGINT DEFAULT 0,
+                capts INT DEFAULT 0,
+                last_seen DOUBLE PRECISION DEFAULT 0,
+                game_nick TEXT DEFAULT '',
+                warns TEXT DEFAULT '[]',
+                joined_clan_ts DOUBLE PRECISION DEFAULT 0,
+                afk_until DOUBLE PRECISION DEFAULT 0,
+                afk_reason TEXT DEFAULT ''
+            )
+        """)
+        # Безопасно добавляем новые колонки, если таблица уже существовала
+        await conn.execute("ALTER TABLE clan_users ADD COLUMN IF NOT EXISTS joined_clan_ts DOUBLE PRECISION DEFAULT 0")
+        await conn.execute("ALTER TABLE clan_users ADD COLUMN IF NOT EXISTS afk_until DOUBLE PRECISION DEFAULT 0")
+        await conn.execute("ALTER TABLE clan_users ADD COLUMN IF NOT EXISTS afk_reason TEXT DEFAULT ''")
+
+        rows = await conn.fetch("SELECT * FROM clan_users")
+        for r in rows:
+            stats_data[r["user_id"]] = {
+                "voice_sec": r["voice_sec"],
+                "capts": r["capts"],
+                "last_seen": r["last_seen"],
+                "game_nick": r["game_nick"] or "",
+                "warns": json.loads(r["warns"] or "[]"),
+                "joined_clan_ts": r["joined_clan_ts"] or 0,
+                "afk_until": r["afk_until"] or 0,
+                "afk_reason": r["afk_reason"] or ""
+            }
+    print(f"База данных подключена! Загружено профилей: {len(stats_data)}")
+
+async def sync_user_db(user_id: int):
+    if not db_pool:
+        return
+    uid = str(user_id)
+    info = stats_data.get(uid)
+    if not info:
+        return
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO clan_users (user_id, voice_sec, capts, last_seen, game_nick, warns, joined_clan_ts, afk_until, afk_reason)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (user_id) DO UPDATE SET
+                voice_sec = EXCLUDED.voice_sec,
+                capts = EXCLUDED.capts,
+                last_seen = EXCLUDED.last_seen,
+                game_nick = EXCLUDED.game_nick,
+                warns = EXCLUDED.warns,
+                joined_clan_ts = EXCLUDED.joined_clan_ts,
+                afk_until = EXCLUDED.afk_until,
+                afk_reason = EXCLUDED.afk_reason
+        """, uid, info["voice_sec"], info["capts"], info["last_seen"], info["game_nick"],
+            json.dumps(info["warns"], ensure_ascii=False), info["joined_clan_ts"], info["afk_until"], info["afk_reason"])
+
+def touch_user(user_id: int, nick: str = None, set_joined: bool = False):
     uid = str(user_id)
     if uid not in stats_data:
-        stats_data[uid] = {"voice_sec": 0, "capts": 0, "last_seen": time.time(), "game_nick": ""}
+        stats_data[uid] = {
+            "voice_sec": 0, "capts": 0, "last_seen": time.time(),
+            "game_nick": "", "warns": [], "joined_clan_ts": 0, "afk_until": 0, "afk_reason": ""
+        }
     stats_data[uid]["last_seen"] = time.time()
     if nick:
         stats_data[uid]["game_nick"] = nick
+    if set_joined:
+        stats_data[uid]["joined_clan_ts"] = time.time()
 
-def flush_active_voice(guild: discord.Guild):
+async def flush_active_voice(guild: discord.Guild):
     now = time.time()
     for uid_str, join_ts in list(voice_sessions.items()):
         member = guild.get_member(int(uid_str))
@@ -42,7 +100,13 @@ def flush_active_voice(guild: discord.Guild):
             touch_user(int(uid_str))
             stats_data[uid_str]["voice_sec"] += int(now - join_ts)
             voice_sessions[uid_str] = now
-    save_stats(stats_data)
+            await sync_user_db(int(uid_str))
+
+def can_review(member: discord.Member) -> bool:
+    if member.guild_permissions.administrator:
+        return True
+    role = discord.utils.get(member.guild.roles, name=ROLE_RECRUITER_NAME)
+    return role in member.roles if role else False
 
 class CaptView(discord.ui.View):
     def __init__(self, max_players: int, title: str, target: str, time_str: str):
@@ -75,7 +139,7 @@ class CaptView(discord.ui.View):
         if interaction.user.id not in self.counted_users:
             self.counted_users.add(interaction.user.id)
             stats_data[str(interaction.user.id)]["capts"] += 1
-        save_stats(stats_data)
+        await sync_user_db(interaction.user.id)
         await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
     @discord.ui.button(label="Выйти с капта", style=discord.ButtonStyle.danger, emoji="❌", custom_id="capt_leave")
@@ -85,13 +149,24 @@ class CaptView(discord.ui.View):
         self.roster.remove(interaction.user)
         await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
+    @discord.ui.button(label="Кто не в войсе?", style=discord.ButtonStyle.secondary, emoji="🔍", custom_id="capt_check_voice")
+    async def check_voice(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not can_review(interaction.user):
+            return await interaction.response.send_message("⛔ Проверять войс могут только офицеры/рекрутеры!", ephemeral=True)
+        if not self.roster:
+            return await interaction.response.send_message("Список на капт пока пуст.", ephemeral=True)
+        missing = []
+        for u in self.roster:
+            member = interaction.guild.get_member(u.id)
+            if not member or not member.voice or not member.voice.channel or member.voice.channel == interaction.guild.afk_channel:
+                missing.append(u.mention)
+        if not missing:
+            return await interaction.response.send_message("✅ **Все записавшиеся уже сидят в голосовых каналах!**", ephemeral=True)
+        await interaction.response.send_message(
+            content=f"🔊 **Срочно зайти в войс на капт ({self.target}):** {', '.join(missing)}",
+            allowed_mentions=discord.AllowedMentions(users=True)
+        )
 pending_applicants = set()
-
-def can_review(member: discord.Member) -> bool:
-    if member.guild_permissions.administrator:
-        return True
-    role = discord.utils.get(member.guild.roles, name=ROLE_RECRUITER_NAME)
-    return role in member.roles if role else False
 
 class ReviewApplicationView(discord.ui.View):
     def __init__(self, applicant: discord.Member, game_nick: str):
@@ -115,8 +190,8 @@ class ReviewApplicationView(discord.ui.View):
             await self.applicant.edit(nick=self.game_nick)
         except Exception:
             pass
-        touch_user(self.applicant.id, nick=self.game_nick)
-        save_stats(stats_data)
+        touch_user(self.applicant.id, nick=self.game_nick, set_joined=True)
+        await sync_user_db(self.applicant.id)
         try:
             await self.applicant.send(f"🎉 Ваша заявка на сервере **{interaction.guild.name}** одобрена! Доступ открыт.")
         except Exception:
@@ -183,159 +258,32 @@ class ApplyButtonView(discord.ui.View):
         modal.review_channel_id = self.review_channel_id
         await interaction.response.send_modal(modal)
 
-class RollcallModal(discord.ui.Modal, title="Перекличка клана Robrun"):
-    nick = discord.ui.TextInput(label="Ваш точный ник в игре Robrun", placeholder="Введите ник для сверки со списком клана", max_length=32)
+class PurgeKickView(discord.ui.View):
+    def __init__(self, candidate_ids: list):
+        super().__init__(timeout=600)
+        self.candidate_ids = candidate_ids
 
-    async def on_submit(self, interaction: discord.Interaction):
-        touch_user(interaction.user.id, nick=self.nick.value)
-        save_stats(stats_data)
-        try:
-            await interaction.user.edit(nick=self.nick.value)
-        except Exception:
-            pass
-        self.view_ref.confirmed[interaction.user.id] = self.nick.value
-        await self.view_ref.update_msg(interaction)
-
-class RollcallView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-        self.confirmed = {}
-
-    def build_embed(self):
-        embed = discord.Embed(
-            title="📋 Перекличка состава (Чистка клана)",
-            description="Нажмите кнопку ниже и укажите свой актуальный игровой ник в **Robrun**.\nВсе, кто не отметится, будут исключены из клана и Discord!",
-            color=discord.Color.orange()
+    @discord.ui.button(label="Снять роль @Боец со всех из списка", style=discord.ButtonStyle.danger, emoji="🧹")
+    async def mass_kick(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.administrator:
+            return await interaction.response.send_message("⛔ Массовое снятие роли доступно только Администраторам!", ephemeral=True)
+        role = discord.utils.get(interaction.guild.roles, name=ROLE_MEMBER_NAME)
+        if not role:
+            return await interaction.response.send_message(f"Роль `{ROLE_MEMBER_NAME}` не найдена!", ephemeral=True)
+        removed_count = 0
+        for uid in self.candidate_ids:
+            m = interaction.guild.get_member(uid)
+            if m and role in m.roles:
+                try:
+                    await m.remove_roles(role)
+                    removed_count += 1
+                    try:
+                        await m.send(f"🧹 Вы были исключены из основного состава клана на сервере **{interaction.guild.name}** по итогам чистки (неактив).")
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        await interaction.response.edit_message(
+            content=f"✅ **Чистка завершена!** Роль `{ROLE_MEMBER_NAME}` снята с **{removed_count}** игроков.",
+            view=None
         )
-        text = "\n".join([f"{i+1}. <@{uid}> — **{gnick}**" for i, (uid, gnick) in enumerate(self.confirmed.items())]) or "*Пока никто не отметился*"
-        embed.add_field(name=f"Отметились ({len(self.confirmed)})", value=text[:1024], inline=False)
-        return embed
-
-    async def update_msg(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="Я активен (ввести ник)", style=discord.ButtonStyle.success, emoji="✅", custom_id="rollcall_confirm")
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        modal = RollcallModal()
-        modal.view_ref = self
-        await interaction.response.send_modal(modal)
-
-class ClanBot(commands.Bot):
-    def __init__(self):
-        intents = discord.Intents.default()
-        intents.members = True
-        intents.voice_states = True
-        super().__init__(command_prefix="!", intents=intents)
-
-    async def setup_hook(self):
-        await self.tree.sync()
-
-bot = ClanBot()
-
-@bot.event
-async def on_ready():
-    now = time.time()
-    for guild in bot.guilds:
-        for vc in guild.voice_channels:
-            if vc != guild.afk_channel:
-                for m in vc.members:
-                    if not m.bot:
-                        voice_sessions[str(m.id)] = now
-    print(f"Бот запущен как {bot.user}")
-
-@bot.event
-async def on_member_join(member: discord.Member):
-    channel = discord.utils.get(member.guild.text_channels, name=WELCOME_CHANNEL_NAME)
-    if channel:
-        await channel.send(f"👋 Привет, {member.mention}! Нажми кнопку **«Подать заявку в клан»** выше и заполни анкету.", delete_after=60)
-
-@bot.event
-async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    if member.bot:
-        return
-    uid = str(member.id)
-    now = time.time()
-    afk = member.guild.afk_channel
-
-    if uid in voice_sessions:
-        elapsed = int(now - voice_sessions.pop(uid))
-        if elapsed > 0:
-            touch_user(member.id)
-            stats_data[uid]["voice_sec"] += elapsed
-            save_stats(stats_data)
-
-    if after.channel and after.channel != afk:
-        voice_sessions[uid] = now
-        touch_user(member.id)
-        save_stats(stats_data)
-
-@bot.tree.command(name="capt", description="Создать сбор на капт")
-@app_commands.describe(target="Название бизнеса или района", slots="Количество мест (по умолчанию 12)", time="Время капта")
-async def capt(interaction: discord.Interaction, target: str, slots: int = 12, time: str = "Сейчас"):
-    role = discord.utils.get(interaction.guild.roles, name=ROLE_MEMBER_NAME)
-    role_mention = role.mention if role else f"@{ROLE_MEMBER_NAME}"
-    view = CaptView(max_players=slots, title="Сбор на капт Robrun", target=target, time_str=time)
-    await interaction.response.send_message(content=f"@everyone {role_mention} — общий сбор на капт (**{target}**)!", embed=view.create_embed(), view=view, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
-
-@bot.tree.command(name="recruit", description="Создать панель с кнопкой заявки в клан")
-@app_commands.describe(review_channel="Закрытый канал, куда будут приходить анкеты")
-async def recruit(interaction: discord.Interaction, review_channel: discord.TextChannel):
-    embed = discord.Embed(title="🛡️ Вступление в клан", description="Добро пожаловать! Нажми кнопку **«Подать заявку в клан»** ниже, заполни все 5 пунктов и дождись решения рекрутера.", color=discord.Color.blue())
-    await interaction.channel.send(embed=embed, view=ApplyButtonView(review_channel.id))
-    await interaction.response.send_message("✅ Панель вступления установлена!", ephemeral=True)
-
-@bot.tree.command(name="activity", description="Показать активность бойцов в войсе и на каптах")
-async def activity(interaction: discord.Interaction):
-    flush_active_voice(interaction.guild)
-    role = discord.utils.get(interaction.guild.roles, name=ROLE_MEMBER_NAME)
-    members = role.members if role else [m for m in interaction.guild.members if not m.bot]
-    rows = []
-    now = time.time()
-    for m in members:
-        info = stats_data.get(str(m.id), {"voice_sec": 0, "capts": 0, "last_seen": 0, "game_nick": ""})
-        hrs = round(info["voice_sec"] / 3600, 1)
-        days_ago = int((now - info["last_seen"]) / 86400) if info["last_seen"] else 999
-        seen_str = "сегодня" if days_ago == 0 else (f"{days_ago} дн. назад" if days_ago < 900 else "не замечен")
-        gnick = f" [{info['game_nick']}]" if info.get("game_nick") else ""
-        rows.append((info["voice_sec"], f"• {m.mention}{gnick} — войс: **{hrs} ч.** | капты: **{info['capts']}** | актив: *{seen_str}*"))
-    rows.sort(key=lambda x: x[0], reverse=True)
-    desc = "\n".join([r[1] for r in rows[:25]]) or "Нет участников с ролью Боец."
-    embed = discord.Embed(title="📊 Активность состава клана", description=desc[:4000], color=discord.Color.teal())
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="purge", description="Найти неактивных бойцов для чистки клана")
-@app_commands.describe(days="Не заходил больше N дней (по умолчанию 5)", min_hours="Минимум часов в войсе (по умолчанию 1.0)")
-async def purge(interaction: discord.Interaction, days: int = 5, min_hours: float = 1.0):
-    flush_active_voice(interaction.guild)
-    role = discord.utils.get(interaction.guild.roles, name=ROLE_MEMBER_NAME)
-    members = role.members if role else [m for m in interaction.guild.members if not m.bot]
-    now = time.time()
-    to_kick = []
-    for m in members:
-        info = stats_data.get(str(m.id), {"voice_sec": 0, "capts": 0, "last_seen": 0, "game_nick": ""})
-        hrs = round(info["voice_sec"] / 3600, 1)
-        days_ago = int((now - info["last_seen"]) / 86400) if info["last_seen"] else 999
-        if days_ago >= days or hrs < min_hours:
-            seen_str = f"{days_ago} дн. назад" if days_ago < 900 else "вообще не заходил"
-            gnick = f" ({info['game_nick']})" if info.get("game_nick") else ""
-            to_kick.append(f"❌ {m.mention}{gnick} — войс: **{hrs} ч.**, был: **{seen_str}**")
-    text = "\n".join(to_kick[:30]) or "✅ Все бойцы активны и проходят по норме!"
-    embed = discord.Embed(title=f"🧹 Кандидаты на кик (неактив > {days} дн. или войс < {min_hours} ч.)", description=text[:4000], color=discord.Color.dark_red())
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="rollcall", description="Запустить перекличку состава с вводом игрового ника")
-async def rollcall(interaction: discord.Interaction):
-    role = discord.utils.get(interaction.guild.roles, name=ROLE_MEMBER_NAME)
-    role_mention = role.mention if role else "@everyone"
-    view = RollcallView()
-    await interaction.response.send_message(content=f"@everyone {role_mention} — **ПЕРЕКЛИЧКА КЛАНА!**", embed=view.build_embed(), view=view, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
-
-@bot.tree.command(name="reset_stats", description="Сбросить статистику войса и каптов после чистки")
-@app_commands.checks.has_permissions(administrator=True)
-async def reset_stats(interaction: discord.Interaction):
-    stats_data.clear()
-    save_stats(stats_data)
-    await interaction.response.send_message("♻️ Статистика войса и каптов обнулена для нового периода!", ephemeral=True)
-
-token = os.getenv("BOT_TOKEN") or os.getenv("TOKEN") or os.getenv("DISCORD_TOKEN")
-bot.run(token)
