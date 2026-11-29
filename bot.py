@@ -541,6 +541,5 @@ async def reset_stats(interaction: discord.Interaction):
         await sync_user_db(int(uid))
     await interaction.response.send_message("♻️ Статистика войса и каптов обнулена (варны, отпуска и ники сохранены)!", ephemeral=True)
 
-token = (os.getenv("DISCORD_BOT_TOKEN") or os.getenv("DISCORD_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
+token = (os.getenv("DISCORD_BOT_TOKEN") or os.getenv("DISCORD_TOKEN") or "").strip()
 bot.run(token)
-
